@@ -1,0 +1,688 @@
+"""
+This script performs the training and evaluation
+of a machine learning model using data scraped from otomoto.pl .
+
+The following steps are performed in this script:
+
+1. Download the "offers.csv" file from a Google Cloud Storage bucket to a local directory.
+2. Create a Spark session.
+3. Read the data from the "offers.csv" file using Spark.
+4. Filter the data based on specified conditions.
+5. Preprocess the data by cleaning and transforming the columns.
+6. Perform feature engineering to create additional features.
+7. Split the data into train, validation, and test sets.
+8. Perform feature selection using Recursive Feature Elimination
+with Cross-Validation (RFECV) and XGBoost.
+9. Perform hyperparameter tuning using GridSearchCV on XGBoost.
+10. Train the final model using the selected features and hyperparameters.
+11. Evaluate the model on the test set.
+12. Save the trained model.
+
+Note: The script uses various configuration parameters specified in the "config.json" file.
+
+"""
+import json
+import logging
+import os
+from functools import reduce
+from typing import Dict, List, Tuple
+
+import mlflow
+import numpy as np
+
+# import pandas as pd
+# import pyspark
+from google.cloud import storage
+from prefect import flow, task
+from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql.functions import col, regexp_replace, when
+from sklearn.feature_selection import RFECV
+from sklearn.metrics import mean_squared_error, r2_score, mean_absolute_error
+from sklearn.model_selection import GridSearchCV, train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import QuantileTransformer, StandardScaler
+from xgboost import XGBRegressor
+
+# Load configuration from config.json
+os.environ[
+    "GOOGLE_APPLICATION_CREDENTIALS"
+] = "/home/konradballegro/.ssh/ny-rides-konrad-b5129a6f2e66.json"
+CONFIG_PATH = "/home/konradballegro/training/config/config.json"
+TRACKING_SERVER_HOST = "34.77.180.77"
+
+with open(CONFIG_PATH, encoding="UTF-8") as json_file:
+    config = json.load(json_file)
+
+
+# Extracting config variables
+BUCKET_NAME = config["BUCKET_NAME"]
+SOURCE_PATH = config["SOURCE_PATH"]
+DESTINATION_PATH = config["DESTINATION_PATH"]
+FILE_NAME = config["FILE_NAME"]
+SPARK_SESSION_SCOPE = config["SPARK_SESSION_SCOPE"]
+SPARK_SESSION_NAME = config["SPARK_SESSION_NAME"]
+HEADER = config["HEADER"]
+INFER_SCHEMA = config["INFER_SCHEMA"]
+FILE_PATH = config["FILE_PATH"]
+TARGET_NAME = config["TARGET_NAME"]
+TARGET_OUTPUT_DISTRIBUTION = config["TARGET_OUTPUT_DISTRIBUTION"]
+DISTINCT_COLUMNS = config["DISTINCT_COLUMNS"]
+COLUMNS_TO_DROP = config["COLUMNS_TO_DROP"]
+DOOR_COLUMNS = config["DOOR_COLUMNS"]
+BODY_COLUMNS = config["BODY_COLUMNS"]
+FUEL_COLUMNS = config["FUEL_COLUMNS"]
+BRAND_COLUMNS = config["BRAND_COLUMNS"]
+REMAINDER_SIZE = config["REMAINDER_SIZE"]
+TEST_SIZE = config["TEST_SIZE"]
+RANDOM_STATE = config["RANDOM_STATE"]
+MODEL_PATH = config["MODEL_PATH"]
+REGRESSOR_GRID = config["REGRESSOR_GRID"]
+METRIC = config["METRIC"]
+
+# Create logger
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+
+
+# Copy offercs.csv from GCP bucket to VM
+@task(retries=0, retry_delay_seconds=2)
+def files_download(bucket_name: str, source_path: str, destination_path: str) -> None:
+    """
+    Downloads the "offers.csv" file from the specified
+    Google Cloud Storage bucket to the local destination path.
+
+    Args:
+        bucket_name (str): The name of the Google Cloud Storage bucket.
+        source_path (str): The path of the file within the bucket.
+        destination_path (str): The local destination path to save the downloaded file.
+
+    Returns:
+        None
+
+    """
+    logger.info(
+        "Downloading file from bucket '%s' to '%s'", bucket_name, destination_path
+    )
+    storage_client = storage.Client()
+    bucket = storage_client.bucket(bucket_name)
+    blob = bucket.blob(source_path)
+    blob.download_to_filename(destination_path)
+    logger.info("File downloaded successfully")
+
+
+@task(retries=0, retry_delay_seconds=2)
+def session_create(spark_session_scope: str, spark_session_name: str) -> SparkSession:
+    """
+    Creates a Spark session with the specified scope and name.
+
+    Args:
+        spark_session_scope (str): The Spark session scope.
+        spark_session_name (str): The Spark session name.
+
+    Returns:
+        session (SparkSession): The created Spark session.
+
+    """
+    logger.info("Creating Spark session...")
+    session = (
+        SparkSession.builder.master(spark_session_scope)
+        .appName(spark_session_name)
+        .getOrCreate()
+    )
+    logger.info("Spark session created")
+    return session
+
+
+@task(retries=0, retry_delay_seconds=2)
+def data_read(
+    spark_session: SparkSession, header: bool, infer_schema: bool, file_path: str
+) -> DataFrame:
+    """
+    Reads the data from the specified file using the provided Spark session.
+
+    Args:
+        spark_session (SparkSession): The Spark session.
+        header (bool): Whether the file has a header row.
+        infer_schema (bool): Whether to infer the schema of the data.
+        file_path (str): The path of the file to read.
+
+    Returns:
+        data_frame (DataFrame): The Spark DataFrame containing the read data.
+
+    """
+    logger.info("Reading data from file: '%s'", file_path)
+    return (
+        spark_session.read.option("header", header)
+        .option("inferSchema", infer_schema)
+        .csv(file_path)
+    )
+
+
+@task(retries=0, retry_delay_seconds=2)
+def data_filter(data_frame) -> DataFrame:
+    """
+    Filters the data based on specified conditions.
+
+    Args:
+        data_frame (DataFrame): The input Spark DataFrame.
+
+    Returns:
+        filtered_data_frame (DataFrame): The filtered Spark DataFrame.
+
+    """
+    logger.info("Filtering data...")
+    conditions = [
+        (data_frame["Currency"] == "PLN"),
+        (data_frame["Country of origin"] == "Polska"),
+        data_frame["Accident-free"].isNotNull(),
+        data_frame["Price"].isNotNull(),
+        data_frame["Offer from"].isNotNull(),
+        data_frame["Condition"].isNotNull(),
+        (data_frame["Condition"] == "Używane"),
+        data_frame["Vehicle brand"].isNotNull(),
+        data_frame["Year of production"].isNotNull(),
+        data_frame["Mileage"].isNotNull(),
+        data_frame["Fuel type"].isNotNull(),
+        data_frame["Power"].isNotNull(),
+        data_frame["Gearbox"].isNotNull(),
+        data_frame["Body type"].isNotNull(),
+        data_frame["Number of doors"].isNotNull(),
+    ]
+    logger.info("Data filtered")
+    return data_frame.filter(reduce(lambda a, b: a & b, conditions))
+
+
+@task(retries=0, retry_delay_seconds=2)
+def data_preprocess(data_frame: DataFrame) -> DataFrame:
+    """
+    Preprocesses the data by cleaning and transforming the columns.
+
+    Args:
+        data_frame (DataFrame): The input Spark DataFrame.
+
+    Returns:
+        cleaned_data_frame (DataFrame): The preprocessed Spark DataFrame.
+
+    """
+    logger.info("Preprocessing data...")
+    data_frame_cleaned = data_frame.select(
+        col("Price").cast("float").alias("Price"),
+        "Offer from",
+        "Condition",
+        "Vehicle brand",
+        "Vehicle model",
+        col("Year of production").cast("string").alias("Year of production"),
+        regexp_replace(regexp_replace(col("Mileage"), " ", ""), "km", "")
+        .cast("float")
+        .alias("Mileage"),
+        "Fuel type",
+        regexp_replace(regexp_replace(col("Power"), " ", ""), "KM", "")
+        .cast("integer")
+        .alias("Power"),
+        "Gearbox",
+        "Body type",
+        regexp_replace(col("Number of doors"), "\\.0$", "").alias("Number of doors"),
+        "URL path",
+        "ID",
+        "Epoch",
+    )
+    logger.info("Data preprocessed")
+    return data_frame_cleaned
+
+
+@task(retries=0, retry_delay_seconds=2)
+def features_engineer(
+    data_frame: DataFrame,
+    distinct_columns: List[str],
+    columns_to_drop: List[str],
+    brand_columns: List[str],
+    fuel_columns: List[str],
+    body_columns: List[str],
+    door_columns: List[str],
+) -> DataFrame:
+    """
+        Performs feature engineering to create additional features based on the input DataFrame.
+
+        Args:
+            data_frame (DataFrame): The input Spark DataFrame.
+            distinct_columns (list): A list of columns
+            to perform feature engineering on distinct values.
+            columns_to_drop (list): A list of columns to drop from the DataFrame.
+            brand_columns (list): A list of columns representing different vehicle brands.
+            fuel_columns (list): A list of columns representing different fuel types.
+            body_columns (list): A list of columns representing different body types.
+            door_columns (list): A list of columns representing different number of doors.
+
+    Returns:
+        features_data_frame (DataFrame): Pandas DataFrame with additional engineered features.
+
+    """
+    logger.info("Performing feature engineering...")
+    for column in distinct_columns:
+        distinct_values = (
+            data_frame.select(column).distinct().rdd.flatMap(lambda x: x).collect()
+        )
+        for value in distinct_values:
+            column_name = f"{column.replace(' ', '_')}_{value.replace(' ', '_')}"
+            data_frame = data_frame.withColumn(
+                column_name, when(data_frame[column] == value, 1).otherwise(0)
+            )
+
+    data_frame = data_frame.drop(*columns_to_drop).filter(
+        data_frame["Price"].isNotNull()
+    )
+    data_frame_pd = data_frame.toPandas()
+
+    # Number of Brands
+    data_frame_pd["brand_count"] = data_frame_pd[brand_columns].sum(axis=1)
+    data_frame_pd["brand_ratio"] = data_frame_pd[brand_columns].sum(axis=1) / len(
+        brand_columns
+    )
+
+    # Fuel Type Count
+    data_frame_pd["fuel_type_count"] = data_frame_pd[fuel_columns].sum(axis=1)
+    data_frame_pd["fuel_type_ratio"] = data_frame_pd[fuel_columns].sum(axis=1) / len(
+        fuel_columns
+    )
+
+    # Body Type Count
+    data_frame_pd["body_type_count"] = data_frame_pd[body_columns].sum(axis=1)
+    data_frame_pd["body_type_ratio"] = data_frame_pd[body_columns].sum(axis=1) / len(
+        body_columns
+    )
+
+    # Door Count
+    data_frame_pd["door_number_count"] = data_frame_pd[door_columns].sum(axis=1)
+    data_frame_pd["door_number_ratio"] = data_frame_pd[door_columns].sum(axis=1) / len(
+        door_columns
+    )
+
+    logger.info("Feature engineering completed")
+    return data_frame_pd
+
+
+@task(retries=0, retry_delay_seconds=2)
+def data_split(
+    data_frame: DataFrame,
+    target_name: str,
+    remainder_size: float,
+    test_size: float,
+    random_state: int,
+) -> Tuple[DataFrame, DataFrame, DataFrame, DataFrame, DataFrame, DataFrame]:
+    """
+    Splits the data into train, validation, and test sets based on the specified ratios.
+
+    Args:
+        data_frame (DataFrame): The input Pandas DataFrame.
+        target_name (str): The name of target column.
+        remainder_size (float): The ratio of validation and test data.
+        test_size (float): The ratio of test data.
+        random_state (int): The value of random seed.
+
+    Returns:
+        X_train (DataFrame): The train split DataFrame.
+        X_val (DataFrame): The validation split DataFrame.
+        X_test (DataFrame): The test split DataFrame.
+        y_train (DataFrame): The train target split DataFrame.
+        y_val (DataFrame): The validation target split DataFrame.
+        y_test (DataFrame): The test target split DataFrame.
+
+    """
+    logger.info("Splitting data into train and test sets...")
+
+    y = data_frame[target_name].to_numpy().reshape(-1, 1)
+    X = data_frame.loc[:, ~data_frame.columns.isin([target_name])]
+    X_train, X_remain, y_train, y_remain = train_test_split(
+        X, y, test_size=remainder_size, random_state=random_state
+    )
+    X_val, X_test, y_val, y_test = train_test_split(
+        X_remain, y_remain, test_size=test_size, random_state=random_state
+    )
+
+    logger.info("Data split completed")
+    return X_train, X_val, X_test, y_train, y_val, y_test
+
+
+@task(retries=0, retry_delay_seconds=2)
+def features_select(
+    x_train: DataFrame, y_train: DataFrame, target_output_distribution: str
+) -> List[str]:
+    """
+    Performs feature selection using Recursive Feature Elimination with Cross-Validation (RFECV).
+
+    Args:
+        x_train (DataFrame): The train split DataFrame.
+        y_train: The train target split DataFrame.
+        target_output_distribution (str): The name of expected output distribution
+
+    Returns:
+        selected_features (list): The list of selected features.
+        pipeline (): .
+        selected_features (): .
+        scaler (): .
+        transformer (): .
+
+    """
+    logger.info("Performing feature selection...")
+
+    scaler = StandardScaler()
+    transformer = QuantileTransformer(output_distribution=target_output_distribution)
+    selector = RFECV(
+        estimator=XGBRegressor(random_state=RANDOM_STATE),
+        step=50,
+        cv=5,
+        scoring=METRIC,
+        n_jobs=-1,
+        verbose=1,
+    )
+
+    pipeline = Pipeline(
+        steps=[
+            ("scaler", scaler),
+            ("transformer", transformer),
+            ("selector", selector),
+        ],
+        verbose=1,
+    )
+
+    x_scaled = scaler.fit_transform(x_train[["Mileage", "Power"]])
+    x_transformed = x_train.copy()
+    x_transformed[["Mileage", "Power"]] = x_scaled
+
+    y_transformed = transformer.fit_transform(y_train.reshape(-1, 1))
+
+    pipeline.fit(x_transformed, y_transformed)
+
+    selected_features = [
+        feature
+        for feature, selected in zip(
+            x_train.columns, pipeline.named_steps["selector"].support_
+        )
+        if selected
+    ]
+
+    logger.info("Selected features:")
+    for feature in selected_features:
+        logger.info(feature)
+
+    logger.info("Feature selection completed")
+    return pipeline, selected_features, scaler, transformer
+
+
+@task(retries=0, retry_delay_seconds=2)
+def hyperparameters_gridsearch(
+    x_train: DataFrame,
+    y_train: DataFrame,
+    x_val: DataFrame,
+    y_val: DataFrame,
+    regressor_grid: Dict,
+    metric: str,
+    selected_features: List[str],
+    scaler: StandardScaler,
+    transformer: QuantileTransformer,
+) -> Dict:
+    """
+    Performs hyperparameter tuning using GridSearchCV.
+
+    Args:
+        x_train (DataFrame): The training DataFrame.
+        y_train (): .
+        x_val (): .
+        y_val (): .
+        regressor_grid (): .
+        metric (): .
+        selected_features (): .
+        scaler (): .
+        transformer (): .
+
+    Returns:
+        results: ().
+
+    """
+    logger.info("Starting hyperparameter grid search...")
+
+    regressors = {"XGBoost": XGBRegressor(n_jobs=-1)}
+    parameters = regressor_grid
+    print(f"PARAMETRS:, {parameters}")
+    results = {}
+
+    for regressor_label, regressor in regressors.items():
+        logger.info("Now training: %s", regressor_label)
+
+        steps = [
+            ("scaler", scaler),
+            ("transformer", transformer),
+            ("regressor", regressor),
+        ]
+        pipeline = Pipeline(steps=steps)
+        param_grid = parameters[regressor_label]
+        logger.info("PARAM GRID: %s", param_grid)
+
+        gscv = GridSearchCV(
+            pipeline,
+            param_grid,
+            cv=5,
+            n_jobs=-1,
+            verbose=1,
+            scoring=metric,
+        )
+
+        selected_feature_indices = [
+            x_train.columns.get_loc(feature) for feature in selected_features
+        ]
+        x_train_selected = x_train.iloc[:, selected_feature_indices]
+
+        gscv.fit(x_train_selected, np.ravel(y_train))
+        best_estimator = gscv.best_estimator_
+        best_params = gscv.best_params_
+        best_score = gscv.best_score_
+
+        # pipeline.set_params(**best_params)
+        regressor.set_params(**best_params)
+
+        x_val_selected = x_val.iloc[:, selected_feature_indices]
+        y_pred = gscv.predict(x_val_selected)
+        # y_pred = best_estimator.predict(x_val)
+        scoring = r2_score(y_val, y_pred)
+
+        hyperparameters = {
+            "Regressor": gscv,
+            "Best Estimator": best_estimator,
+            "Best Parameters": best_params,
+            "Train": best_score,
+            "Val": scoring,
+        }
+
+        logger.info("Validation results for %s:", regressor_label)
+        logger.info("  - Best Parameters: %s", best_params)
+        logger.info("  - Train Score: %.4f", best_score)
+        logger.info("  - Validation Score: %.4f", scoring)
+
+        results[regressor_label] = hyperparameters
+
+    logger.info("Hyperparameter grid search completed")
+    return results
+
+
+@task(retries=0, retry_delay_seconds=2)
+def model_train(
+    x_train: DataFrame,
+    y_train: DataFrame,
+    selected_features: List[str],
+    hyperparameters: Dict,
+    scaler: StandardScaler,
+    transformer: QuantileTransformer,
+) -> XGBRegressor:
+    """
+    Trains the final model using the selected features and hyperparameters.
+
+    Args:
+        x_train (DataFrame): The training DataFrame.
+        y_train (): .
+        selected_features (): .
+        hyperparameters (): .
+        scaler (): .
+        transformer (): .
+
+    Returns:
+        model: The trained machine learning model.
+    """
+    logger.info("Training the model...")
+
+    # Create the pipeline
+    steps = [
+        ("scaler", scaler),
+        ("transformer", transformer),
+        ("regressor", XGBRegressor(**hyperparameters["XGBoost"]["Best Parameters"])),
+    ]
+    pipeline = Pipeline(steps=steps)
+
+    # Select the desired features
+    selected_feature_indices = [
+        x_train.columns.get_loc(feature) for feature in selected_features
+    ]
+    x_train_selected = x_train.iloc[:, selected_feature_indices]
+
+    # Train the model
+    model = pipeline.fit(x_train_selected, y_train)
+
+    # Perform predictions on the training data
+    y_pred_train = model.predict(x_train_selected)
+
+    # Compute regression metrics
+    mse_train = mean_squared_error(y_train, y_pred_train)
+    rmse_train = np.sqrt(mse_train)
+    mae_train = mean_absolute_error(y_train, y_pred_train)
+    r2_train = r2_score(y_train, y_pred_train)
+
+    logger.info("Training Set Metrics:")
+    logger.info("MSE: %.4f", mse_train)
+    logger.info("RMSE: %.4f", rmse_train)
+    logger.info("MAE: %.4f", mae_train)
+    logger.info("R^2: %.4f", r2_train)
+
+    return model
+
+
+@task(retries=0, retry_delay_seconds=2)
+def model_save(model: XGBRegressor, model_path: str) -> None:
+    """
+    Saves the trained model.
+
+    Args:
+        model: The trained machine learning model.
+        model_path (str): The path to save the model.
+
+    Returns:
+        None
+
+    """
+    # Access the underlying XGBRegressor model from the pipeline
+    regressor = model.named_steps["regressor"]
+
+    regressor.save_model(model_path)
+
+
+@flow
+def otomoto_training_flow(tracking_server_host=TRACKING_SERVER_HOST):
+    """
+    The main Prefect flow for training and evaluating a machine learning model.
+
+    Returns:
+        None
+    """
+    mlflow.set_tracking_uri(f"http://{tracking_server_host}:5000")
+    mlflow.set_experiment("otomoto-used-car-price-prediction")
+
+    with mlflow.start_run():
+        mlflow.autolog()
+
+        # Download offers.csv file
+        files_download(
+            bucket_name=BUCKET_NAME,
+            source_path=os.path.join(SOURCE_PATH, FILE_NAME),
+            destination_path=os.path.join(DESTINATION_PATH, FILE_NAME),
+        )
+
+        # Create Spark session
+        session = session_create(
+            spark_session_scope=SPARK_SESSION_SCOPE,
+            spark_session_name=SPARK_SESSION_NAME,
+        )
+
+        # Read data
+        data_input = data_read(
+            spark_session=session,
+            header=HEADER,
+            infer_schema=INFER_SCHEMA,
+            file_path=FILE_PATH,
+        )
+
+        # Filter data
+        data_filtered = data_filter(data_frame=data_input)
+
+        # Preprocess data
+        data_preprocessed = data_preprocess(data_frame=data_filtered)
+
+        data_engineered = features_engineer(
+            data_frame=data_preprocessed,
+            distinct_columns=DISTINCT_COLUMNS,
+            columns_to_drop=COLUMNS_TO_DROP,
+            brand_columns=BRAND_COLUMNS,
+            fuel_columns=FUEL_COLUMNS,
+            body_columns=BODY_COLUMNS,
+            door_columns=DOOR_COLUMNS,
+        )
+
+        # train_data, test_data = data_split(data_engineered, TEST_SIZE, RANDOM_STATE)
+
+        X_train, X_val, X_test, y_train, y_val, y_test = data_split(
+            data_frame=data_engineered,
+            target_name=TARGET_NAME,
+            remainder_size=REMAINDER_SIZE,
+            test_size=TEST_SIZE,
+            random_state=RANDOM_STATE,
+        )
+
+        # Perform feature selection
+        pipeline, selected_features, scaler, transformer = features_select(
+            x_train=X_train,
+            y_train=y_train,
+            target_output_distribution=TARGET_OUTPUT_DISTRIBUTION,
+        )
+
+        # Perform hyperparameter tuning
+        hyperparameters = hyperparameters_gridsearch(
+            x_train=X_train,
+            y_train=y_train,
+            x_val=X_val,
+            y_val=y_val,
+            regressor_grid=REGRESSOR_GRID,
+            metric=METRIC,
+            selected_features=selected_features,
+            scaler=scaler,
+            transformer=transformer,
+        )
+
+        # Train the final model
+        model_trained = model_train(
+            x_train=X_train,
+            y_train=y_train,
+            selected_features=selected_features,
+            hyperparameters=hyperparameters,
+            scaler=scaler,
+            transformer=transformer,
+        )
+
+        # Save the model
+        model_save(
+            model=model_trained,
+            model_path=MODEL_PATH,
+        )
+
+        autolog_run = mlflow.last_active_run()
+
+
+if __name__ == "__main__":
+    otomoto_training_flow()
